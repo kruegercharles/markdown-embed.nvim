@@ -31,16 +31,21 @@
 ---@field lines_above table[][]
 ---@field lines_below table[][]
 
----@class MarkdownEmbedCacheEntry
+---@class MarkdownEmbedImageSlot
+---@field after integer Number of the rendered line that the image follows
+---@field src string
+
+---@class MarkdownEmbedResult
 ---@field lines MarkdownEmbedChunk[][]
 ---@field widths integer[]
+---@field images MarkdownEmbedImageSlot[]
 
 local DEFAULT_PRIORITY = 4096
 local MAX_CACHE_ENTRIES = 500
 
 ---Rendering is expensive and embeds are updated on every BufEnter, so results are
 ---reused as long as the content and the width stay the same.
----@type table<string, MarkdownEmbedCacheEntry>
+---@type table<string, MarkdownEmbedResult>
 local cache = {}
 local cache_size = 0
 
@@ -424,17 +429,20 @@ local function compose_row(text, row, width)
     return cells, prefix
 end
 
----Converts a decorated buffer to wrapped lines of cells.
+---Converts a decorated buffer to wrapped lines of cells and maps the images to these lines.
 ---@param buffer integer
 ---@param width integer
----@return MarkdownEmbedCell[][]
-local function flatten_buffer(buffer, width)
+---@param images MarkdownEmbedImageMatch[]
+---@return MarkdownEmbedCell[][] lines
+---@return MarkdownEmbedImageSlot[] slots
+local function flatten_buffer(buffer, width, images)
     local lines = vim.api.nvim_buf_get_lines(buffer, 0, -1, false)
     local rows = create_rows(#lines)
     collect_treesitter(buffer, rows)
     collect_extmarks(buffer, rows)
 
     local result = {} ---@type MarkdownEmbedCell[][]
+    local slots = {} ---@type MarkdownEmbedImageSlot[]
     ---@param virtual_lines table[][]
     local function append_virtual_lines(virtual_lines)
         for _, virtual_line in ipairs(virtual_lines) do
@@ -450,42 +458,56 @@ local function flatten_buffer(buffer, width)
             vim.list_extend(result, wrap_cells(cells, width, prefix))
         end
         append_virtual_lines(row.lines_below)
+        for _, image in ipairs(images) do
+            if image.row == index - 1 then
+                table.insert(slots, { after = #result, src = image.src })
+            end
+        end
     end
-    return result
+    return result, slots
 end
 
 ---Renders markdown lines with markview and returns one list of chunks per visible line,
 ---together with the display width of each line. Returns nil if markview cannot be used.
+---Images are only searched if a directory is given, which relative paths are resolved against.
 ---@param content string[]
 ---@param width integer
----@return MarkdownEmbedChunk[][]? lines
----@return integer[]? widths
-function M.render(content, width)
+---@param image_directory string?
+---@return MarkdownEmbedResult?
+function M.render(content, width, image_directory)
     if type(content) ~= "table" or #content == 0 or type(width) ~= "number" or width < 1 then
-        return nil, nil
+        return nil
     end
     local has_markview, markview = pcall(require, "markview")
     if not has_markview or not markview.strict_render then
-        return nil, nil
+        return nil
     end
 
-    local cache_key = width .. "\n" .. table.concat(content, "\n")
-    local cached = cache[cache_key]
-    if cached then
-        return cached.lines, cached.widths
+    local cache_key = width .. "\n" .. (image_directory or "") .. "\n" .. table.concat(content, "\n")
+    if cache[cache_key] then
+        return cache[cache_key]
     end
 
     local buffer = vim.api.nvim_create_buf(false, true)
     if buffer == 0 then
-        return nil, nil
+        return nil
     end
 
     local window = nil ---@type integer?
-    local success, result = pcall(function()
+    local success, result, slots = pcall(function()
         vim.api.nvim_buf_set_lines(buffer, 0, -1, false, content)
         -- Autocommands are skipped so that no LSP, linter or preview attaches to the scratch buffer
         vim.api.nvim_buf_call(buffer, function()
             vim.cmd("noautocmd setlocal filetype=markdown")
+            if image_directory then
+                -- The file does not exist, but its directory is used to resolve image paths
+                vim.cmd({
+                    cmd = "file",
+                    args = { ("%s/.markdown-embed-%d.md"):format(image_directory, buffer) },
+                    magic = { file = false, bar = false },
+                    mods = { noautocmd = true, keepalt = true, silent = true },
+                })
+            end
         end)
 
         -- markview measures the window of the buffer, for example for horizontal rules
@@ -506,7 +528,8 @@ function M.render(content, width)
         vim.api.nvim_set_option_value("signcolumn", "no", { win = window })
 
         markview.strict_render:render(buffer, math.huge, nil)
-        return flatten_buffer(buffer, width)
+        local images = image_directory and require("markdown-embed.images").find(buffer) or {}
+        return flatten_buffer(buffer, width, images)
     end)
 
     pcall(function()
@@ -521,7 +544,7 @@ function M.render(content, width)
 
     if not success then
         vim.notify_once("markdown-embed: markview rendering failed: " .. tostring(result), vim.log.levels.WARN)
-        return nil, nil
+        return nil
     end
 
     local lines = {} ---@type MarkdownEmbedChunk[][]
@@ -534,9 +557,9 @@ function M.render(content, width)
     if cache_size >= MAX_CACHE_ENTRIES then
         cache, cache_size = {}, 0
     end
-    cache[cache_key] = { lines = lines, widths = widths }
+    cache[cache_key] = { lines = lines, widths = widths, images = slots }
     cache_size = cache_size + 1
-    return lines, widths
+    return cache[cache_key]
 end
 
 return M

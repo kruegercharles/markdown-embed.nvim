@@ -26,6 +26,17 @@ vim.api.nvim_set_hl(0, "EmbedMdBoldItalic", {
 ---@field base_path string?
 ---@field mappings MarkdownEmbedMappings
 ---@field use_markview boolean
+---@field render_images boolean Requires use_markview, snacks.nvim and a terminal with unicode placeholders
+
+---@class MarkdownEmbedDisplayed
+---@field extmark integer
+---@field virtual_lines table[][]
+---@field image_sources string[]
+
+---@class MarkdownEmbedPending
+---@field row integer
+---@field virtual_lines table[][]
+---@field image_sources string[]
 
 ---@type MarkdownEmbedConfig
 local config = {
@@ -35,14 +46,25 @@ local config = {
         open_embed = "<Leader>oe",
     },
     use_markview = false,
+    render_images = false,
 }
+
+local namespace = vim.api.nvim_create_namespace("markdown-embed")
+local diagnostic_namespace = vim.api.nvim_create_namespace("markdown-embed-diagnostics")
+
+---Matches a whole embed, e.g. `![text](path/to/file.md#heading)`
+local EMBED_PATTERN = "!%b[]%b()"
+
+---The embeds that are currently displayed in each buffer
+---@type table<integer, MarkdownEmbedDisplayed[]>
+local displayed_embeds = {}
 
 ---Parses a line to extract the path and an optional heading.
 ---@param line string
 ---@return string? path
 ---@return string? heading
 local function get_path_from_line(line)
-    local full_link = line:match("!%b[]%b()")
+    local full_link = line:match(EMBED_PATTERN)
     if not full_link then
         return nil, nil
     end
@@ -79,25 +101,27 @@ end
 ---@param heading string?
 ---@return string[]? content
 ---@return string? error
+---@return string? resolved_path
 local function read_file_content(path, heading)
     -- Just search in the current working directory first
+    local resolved_path = path
     local file = io.open(path, "r")
 
     -- Search from current buffer's directory
     if not file then
         local current_file_dir = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":h")
-        local relative_path = current_file_dir .. "/" .. path
-        file = io.open(relative_path, "r")
+        resolved_path = current_file_dir .. "/" .. path
+        file = io.open(resolved_path, "r")
     end
 
     -- Try with base_path if it's configured
     if not file and config.base_path then
-        local full_path = vim.fn.findfile(path, config.base_path .. ";")
-        file = io.open(full_path, "r")
+        resolved_path = vim.fn.findfile(path, config.base_path .. ";")
+        file = io.open(resolved_path, "r")
     end
 
     if not file then
-        return nil, "Error: Could not read file " .. path
+        return nil, "Embedded file not found: " .. path, nil
     end
 
     local file_lines = {}
@@ -151,7 +175,7 @@ local function read_file_content(path, heading)
         end
 
         if not in_section then
-            return nil, "Error: Heading not found: " .. heading
+            return nil, "Heading not found in " .. path .. ": " .. heading, nil
         end
     end
 
@@ -160,7 +184,7 @@ local function read_file_content(path, heading)
         table.remove(content_to_embed)
     end
 
-    return content_to_embed, nil
+    return content_to_embed, nil, resolved_path
 end
 
 ---Removes markdown formatting characters from text
@@ -359,22 +383,58 @@ local function create_virtual_lines(content, indent, highlight_group)
     return virtual_lines
 end
 
+---Adds all images that are already loaded below the lines they belong to.
+---The result of the renderer is cached, therefore it is copied instead of modified.
+---@param result MarkdownEmbedResult
+---@param max_width integer
+---@return table[][] lines
+---@return integer[] widths
+---@return string[] image_sources
+local function insert_images(result, max_width)
+    if #result.images == 0 then
+        return result.lines, result.widths, {}
+    end
+
+    local images = require("markdown-embed.images")
+    local max_height = vim.api.nvim_win_get_height(0)
+    local lines, widths, image_sources = {}, {}, {}
+    local next_image = 1
+    for index, line in ipairs(result.lines) do
+        table.insert(lines, line)
+        table.insert(widths, result.widths[index])
+        while result.images[next_image] and result.images[next_image].after <= index do
+            local src = result.images[next_image].src
+            table.insert(image_sources, src)
+            local grid = images.get_grid(src, max_width, max_height)
+            for _, grid_line in ipairs(grid and grid.lines or {}) do
+                table.insert(lines, grid_line)
+                table.insert(widths, grid.width)
+            end
+            next_image = next_image + 1
+        end
+    end
+    return lines, widths, image_sources
+end
+
 ---Creates the bordered virtual lines from content that is rendered by markview.
 ---Returns nil if markview is not available, so that the caller can fall back.
 ---@param content string[]?
 ---@param indent string
 ---@param border_hl string
+---@param image_directory string?
 ---@return table[][]? virtual_lines
-local function create_markview_lines(content, indent, border_hl)
+---@return string[] image_sources
+local function create_markview_lines(content, indent, border_hl, image_directory)
     if not content or #content == 0 then
-        return nil
+        return nil, {}
     end
 
     local max_width = math.floor(vim.api.nvim_win_get_width(0) * 0.8)
-    local lines, widths = require("markdown-embed.markview").render(content, max_width)
-    if not lines or not widths then
-        return nil
+    local result = require("markdown-embed.markview").render(content, max_width, image_directory)
+    if not result then
+        return nil, {}
     end
+    local lines, widths, image_sources = insert_images(result, max_width)
 
     local display_width = 0
     for _, width in ipairs(widths) do
@@ -392,16 +452,118 @@ local function create_markview_lines(content, indent, border_hl)
     end
     table.insert(virtual_lines, { { indent .. "└" .. border .. "┘", border_hl } })
 
-    return virtual_lines
+    return virtual_lines, image_sources
 end
 
----Main function to update embedded Markdown content
-local function update_embeds()
-    -- Create a namespace for our extmarks
-    local ns = vim.api.nvim_create_namespace("markdown-embed")
+---Runs a function after a short delay and merges all calls that happen in the meantime.
+---@param callback fun()
+---@param delay_ms integer
+---@return fun()
+local function debounce(callback, delay_ms)
+    local is_scheduled = false
+    return function()
+        if is_scheduled then
+            return
+        end
+        is_scheduled = true
+        vim.defer_fn(function()
+            is_scheduled = false
+            callback()
+        end, delay_ms)
+    end
+end
 
+---Loads the images of all embeds that are visible in a window of the current tab page.
+local load_visible_images = debounce(function()
+    local images = require("markdown-embed.images")
+    for _, window in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+        local bufnr = vim.api.nvim_win_get_buf(window)
+        local first, last = vim.fn.line("w0", window) - 1, vim.fn.line("w$", window)
+        for _, embed in ipairs(displayed_embeds[bufnr] or {}) do
+            local position = vim.api.nvim_buf_get_extmark_by_id(bufnr, namespace, embed.extmark, {})
+            -- The virtual lines of the line above the window can still be visible
+            if position[1] and position[1] >= first - 1 and position[1] <= last then
+                for _, src in ipairs(embed.image_sources) do
+                    images.load(src)
+                end
+            end
+        end
+    end
+end, 50)
+
+---Checks whether exactly the given embeds are already displayed in a buffer.
+---@param bufnr integer
+---@param embeds MarkdownEmbedPending[]
+---@return boolean
+local function is_up_to_date(bufnr, embeds)
+    local displayed = displayed_embeds[bufnr] or {}
+    if #displayed ~= #embeds then
+        return false
+    end
+    for index, embed in ipairs(embeds) do
+        local current = displayed[index]
+        local position = vim.api.nvim_buf_get_extmark_by_id(bufnr, namespace, current.extmark, {})
+        if
+            position[1] ~= embed.row
+            or not vim.deep_equal(current.image_sources, embed.image_sources)
+            or not vim.deep_equal(current.virtual_lines, embed.virtual_lines)
+        then
+            return false
+        end
+    end
+    return true
+end
+
+---Replaces all embeds of a buffer. Nothing is changed if they are already displayed, because
+---new virtual lines can move the view if the window starts inside of an embed.
+---@param bufnr integer
+---@param embeds MarkdownEmbedPending[]
+local function display_embeds(bufnr, embeds)
+    if is_up_to_date(bufnr, embeds) then
+        return
+    end
+
+    vim.api.nvim_buf_clear_namespace(bufnr, namespace, 0, -1)
+    local displayed = {} ---@type MarkdownEmbedDisplayed[]
+    for _, embed in ipairs(embeds) do
+        table.insert(displayed, {
+            extmark = vim.api.nvim_buf_set_extmark(bufnr, namespace, embed.row, 0, {
+                virt_lines = embed.virtual_lines,
+            }),
+            virtual_lines = embed.virtual_lines,
+            image_sources = embed.image_sources,
+        })
+    end
+    displayed_embeds[bufnr] = displayed
+end
+
+---Creates an error diagnostic that covers the embed in the given line.
+---@param row integer
+---@param line string
+---@param message string
+---@return vim.Diagnostic.Set
+local function create_diagnostic(row, line, message)
+    local first, last = line:find(EMBED_PATTERN)
+    return {
+        lnum = row,
+        col = first and first - 1 or 0,
+        end_lnum = row,
+        end_col = last or #line,
+        severity = vim.diagnostic.severity.ERROR,
+        source = "markdown-embed",
+        message = message,
+    }
+end
+
+---Main function to update embedded Markdown content.
+---Embeds that cannot be found are reported as diagnostics.
+local function update_embeds()
     local bufnr = vim.api.nvim_get_current_buf()
-    vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
+    local embeds = {} ---@type MarkdownEmbedPending[]
+    local diagnostics = {} ---@type vim.Diagnostic.Set[]
+    local render_images = config.use_markview
+        and config.render_images
+        and require("markdown-embed.images").is_supported()
 
     local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
     local indent = "  "
@@ -409,31 +571,55 @@ local function update_embeds()
     for i, line in ipairs(lines) do
         local path, heading = get_path_from_line(line)
         if path then
-            local content, err = read_file_content(path, heading)
-            local embedded_lines
-            if err then
-                embedded_lines = create_virtual_lines({ err }, indent, "Error")
+            local content, err, resolved_path = read_file_content(path, heading)
+            if not content then
+                table.insert(diagnostics, create_diagnostic(i - 1, line, err or "Embed not found: " .. path))
             else
-                if heading and content then
+                if heading then
                     -- Prepend the heading to the content to be displayed
                     table.insert(content, 1, "# " .. heading)
                 end
+                local embedded_lines
+                local image_sources = {} ---@type string[]
                 if config.use_markview then
-                    embedded_lines = create_markview_lines(content, indent, "EmbedMdContent")
+                    local image_directory = render_images
+                            and resolved_path
+                            and vim.fn.fnamemodify(resolved_path, ":p:h")
+                        or nil
+                    embedded_lines, image_sources =
+                        create_markview_lines(content, indent, "EmbedMdContent", image_directory)
                 end
                 embedded_lines = embedded_lines or create_virtual_lines(content, indent, "EmbedMdContent")
-            end
-            -- Add empty virtual line above the content
-            table.insert(embedded_lines, 1, { { "" } })
-            -- Add empty virtual line below the content
-            table.insert(embedded_lines, { { "" } })
+                -- Add empty virtual line above the content
+                table.insert(embedded_lines, 1, { { "" } })
+                -- Add empty virtual line below the content
+                table.insert(embedded_lines, { { "" } })
 
-            vim.api.nvim_buf_set_extmark(bufnr, ns, i - 1, 0, {
-                virt_lines = embedded_lines,
-            })
+                table.insert(embeds, { row = i - 1, virtual_lines = embedded_lines, image_sources = image_sources })
+            end
         end
     end
+
+    display_embeds(bufnr, embeds)
+    vim.diagnostic.set(diagnostic_namespace, bufnr, diagnostics)
+    if render_images then
+        load_visible_images()
+    end
 end
+
+---Updates the embeds of all visible markdown buffers.
+local refresh_visible_embeds = debounce(function()
+    local refreshed = {} ---@type table<integer, boolean>
+    local windows = vim.api.nvim_tabpage_list_wins(0)
+    table.insert(windows, 1, vim.api.nvim_get_current_win())
+    for _, window in ipairs(windows) do
+        local bufnr = vim.api.nvim_win_get_buf(window)
+        if not refreshed[bufnr] and vim.api.nvim_buf_get_name(bufnr):match("%.md$") then
+            refreshed[bufnr] = true
+            vim.api.nvim_win_call(window, update_embeds)
+        end
+    end
+end, 50)
 
 ---@param str string?
 ---@return string?
@@ -643,6 +829,27 @@ local function setup(opts)
         group = augroup,
         callback = update_embeds,
     })
+
+    vim.api.nvim_create_autocmd("BufWipeout", {
+        group = augroup,
+        callback = function(event)
+            displayed_embeds[event.buf] = nil
+        end,
+    })
+
+    if config.render_images then
+        local images = require("markdown-embed.images")
+        images.set_on_change(refresh_visible_embeds)
+
+        vim.api.nvim_create_autocmd("WinScrolled", {
+            group = augroup,
+            callback = load_visible_images,
+        })
+        vim.api.nvim_create_autocmd("VimLeavePre", {
+            group = augroup,
+            callback = images.clear,
+        })
+    end
 end
 
 return {

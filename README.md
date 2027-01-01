@@ -16,14 +16,26 @@ Install via Lazy:
 {
    "kruegercharles/markdown-embed.nvim",
 
-    -- For file picken when embedding files
-   dependencies = {"nvim-telescope/telescope.nvim"},
+   dependencies = {
+        -- For file picking when embedding files
+        "nvim-telescope/telescope.nvim",
+        -- Optional, only needed for `use_markview`
+        "OXY2DEV/markview.nvim",
+        -- Optional, only needed for `render_images`
+        "folke/snacks.nvim",
+   },
 
    config = function()
         require("markdown-embed").setup({
             -- The plugin will look for files relative to this path
             -- It should also work independent of that with files in the same folder
             base_path = '/path/to/your/markdown/files',
+
+            -- Render embeds with markview.nvim, so that they look like regular markdown files
+            use_markview = true,
+
+            -- Show images inside of embeds with snacks.nvim, requires `use_markview`
+            render_images = true,
 
             -- Key mappings 
             mappings = {
@@ -50,19 +62,34 @@ To update the embeds, run the command `:UpdateEmbeds`. This will update all embe
 
 Also, embeds are automatically updated when you open or save a markdown file or when you resize the window.
 
-# Known Limitations
-If you use a plugin like [render-markdown.nvim](https://github.com/MeanderingProgrammer/render-markdown.nvim), the content of the embed will only partly be rendered.
+## Missing embeds
+If an embedded file or heading cannot be found, the embed is reported as an error via `vim.diagnostic`. Therefore, it is shown according to your diagnostic configuration, and you can jump to it with e.g. `]d`.
 
-Images like those rendered with [image.nvim](https://github.com/3rd/image.nvim) are not rendered at all.
+# Rendering
+By default, only headings, bold and italic text are highlighted in embeds. Both of the following options are disabled by default and require Neovim 0.11 or newer.
+
+## Markdown
+With `use_markview = true`, embeds are rendered by [markview.nvim](https://github.com/OXY2DEV/markview.nvim). Tables, code blocks, callouts, links, etc. then look the same as in a regular markdown file, and your markview configuration is used for embeds, too.
+
+If markview.nvim is not installed, the default rendering is used.
+
+## Images
+With `render_images = true`, images inside of embeds are shown by [snacks.nvim](https://github.com/folke/snacks.nvim). This requires:
+- `use_markview = true`
+- The `image` module of snacks.nvim to be enabled
+- A terminal that supports [unicode placeholders](https://sw.kovidgoyal.net/kitty/graphics-protocol/#unicode-placeholders), e.g. Kitty or Ghostty
+
+Image paths are resolved relative to the embedded file, and the `image.resolve`, `image.doc.max_width` and `image.doc.max_height` options of snacks.nvim are respected. Images are loaded as soon as their embed becomes visible.
+
+# Known Limitations
+- Other rendering plugins, like [render-markdown.nvim](https://github.com/MeanderingProgrammer/render-markdown.nvim) or [image.nvim](https://github.com/3rd/image.nvim), do not work inside of embeds.
+- Images are always shown below their line, even if they are surrounded by text.
+- LaTeX formulas are not rendered as images inside of embeds.
+- Embeds inside of embeds are not resolved.
 
 If you know how to fix this, please open an issue and/or a pull request.
 
 # Roadmap
-- Render tables in embeds somehow
-- Render checkboxes in embeds
-- Render code blocks in embeds
-- Render inline code in embeds
-- Render URLs in embeds
 - Render Latex in embeds
 - Make plugin way more configurable
 - Add health checks?
