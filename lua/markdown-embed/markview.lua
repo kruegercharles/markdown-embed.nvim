@@ -388,6 +388,13 @@ local function compose_row(text, row, width)
     end
     columns[byte_col] = display_column
 
+    -- Line highlights span the whole width, just like in a regular window. This has to happen
+    -- before placing overlays, so that the gap next to right-aligned text is highlighted as well.
+    local eol_column = display_column + 1
+    if #row.line_highlights > 0 and display_column < width then
+        vim.list_extend(cells, text_to_cells(string.rep(" ", width - display_column), row.line_highlights))
+    end
+
     for _, virtual_text in ipairs(row.virtual_texts) do
         if virtual_text.position ~= "inline" then
             local overlay = chunks_to_cells(virtual_text.chunks, row.line_highlights)
@@ -395,18 +402,13 @@ local function compose_row(text, row, width)
             if virtual_text.position == "right_align" then
                 column = math.max(0, width - cells_width(overlay))
             elseif virtual_text.position == "eol" then
-                column = cells_width(cells) + 1
+                column = eol_column
+                eol_column = eol_column + cells_width(overlay) + 1
             elseif virtual_text.window_col then
                 column = virtual_text.window_col
             end
             cells = overlay_cells(cells, overlay, column)
         end
-    end
-
-    -- Line highlights span the whole width, just like in a regular window
-    local missing = width - cells_width(cells)
-    if #row.line_highlights > 0 and missing > 0 then
-        table.insert(cells, { text = string.rep(" ", missing), width = missing, highlights = row.line_highlights })
     end
 
     local prefix = {} ---@type MarkdownEmbedCell[]
