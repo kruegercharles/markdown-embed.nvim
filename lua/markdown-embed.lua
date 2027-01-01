@@ -96,6 +96,97 @@ local function get_path_from_line(line)
     return path, heading
 end
 
+---Returns the character and length of the fence if a line opens a fenced code block.
+---The fence can directly follow a list marker, for example "- ```python".
+---@param line string
+---@return string? character
+---@return integer? length
+local function get_opening_fence(line)
+    local text = line:gsub("^%s+", "")
+    while text:match("^[-*+]%s+") or text:match("^%d+[.)]%s+") do
+        text = text:gsub("^[-*+]%s+", ""):gsub("^%d+[.)]%s+", "")
+    end
+
+    local fence, info = text:match("^(```+)(.*)$")
+    if fence and not info:find("`", 1, true) then
+        return "`", #fence
+    end
+    fence = text:match("^~~~+")
+    if fence then
+        return "~", #fence
+    end
+    return nil, nil
+end
+
+---Finds all headings and returns their levels by line number. Lines in fenced code blocks
+---are skipped, because comments often look like headings there.
+---@param lines string[]
+---@return table<integer, integer>
+local function get_heading_levels(lines)
+    local levels = {} ---@type table<integer, integer>
+    local fence_character = nil ---@type string?
+    local fence_length = 0
+
+    for line_number, line in ipairs(lines) do
+        if fence_character then
+            local closing_fence = line:match("^%s*(" .. fence_character .. "+)%s*$")
+            if closing_fence and #closing_fence >= fence_length then
+                fence_character = nil
+            end
+        else
+            local character, length = get_opening_fence(line)
+            if character and length then
+                fence_character, fence_length = character, length
+            else
+                local hashes = line:match("^ ? ? ?(#+)%s") or line:match("^ ? ? ?(#+)$")
+                if hashes and #hashes <= 6 then
+                    levels[line_number] = #hashes
+                end
+            end
+        end
+    end
+    return levels
+end
+
+---Removes the differences between a heading in a file and the same heading in a link.
+---@param text string
+---@return string
+local function normalize_heading(text)
+    -- Links can contain regular spaces where the file contains non-breaking ones
+    local normalized = text:gsub("\194\160", " ")
+    -- Ignore ":", because that is how Obsidian handles it
+    normalized = normalized:gsub(":", "")
+    return vim.trim(normalized)
+end
+
+---Finds the line of a heading. A heading with exactly the given text is preferred over
+---headings that only contain it. If there are several, the first one is used.
+---@param lines string[]
+---@param heading_levels table<integer, integer>
+---@param heading string
+---@return integer? line_number
+local function find_heading(lines, heading_levels, heading)
+    local target = normalize_heading(heading)
+    if target == "" then
+        return nil
+    end
+
+    local partial_match = nil ---@type integer?
+    for line_number, line in ipairs(lines) do
+        if heading_levels[line_number] then
+            -- Headings can optionally be closed by hashes, for example "## Heading ##"
+            local text = normalize_heading((line:gsub("^%s*#+", ""):gsub("%s+#+%s*$", "")))
+            if text == target then
+                return line_number
+            end
+            if not partial_match and text:find(target, 1, true) then
+                partial_match = line_number
+            end
+        end
+    end
+    return partial_match
+end
+
 ---Reads the content of a file given a path, optionally starting from a specific heading.
 ---@param path string
 ---@param heading string?
@@ -136,46 +227,19 @@ local function read_file_content(path, heading)
         content_to_embed = file_lines
     else
         -- Heading is specified, extract the section
-        local in_section = false
-        local heading_level = nil
-
-        for _, file_line in ipairs(file_lines) do
-            -- Not exactly sure why, but I have to include the following normalization to match headings correctly
-            local normalized_line = string.gsub(file_line, "\194\160", " ")
-            local normalized_heading = string.gsub(heading, "\194\160", " ")
-
-            -- Ignore ":" in lines, because that is how Obsidian handles it
-            normalized_line = string.gsub(normalized_line, ":", "")
-            normalized_heading = string.gsub(normalized_heading, ":", "")
-
-            local found = string.find(normalized_line, normalized_heading, 1, true)
-            local isHeading = vim.fn.count(file_line, "# ") > 0
-
-            -- Add the heading itself
-            if found and found > 0 and isHeading then
-                heading_level = vim.fn.count(file_line, "#")
-                in_section = true
-                goto continue
-            end
-
-            -- Add every other line within the section
-            if in_section then
-                local current_level = 0
-                if isHeading then
-                    current_level = vim.fn.count(file_line, "#")
-                end
-                if current_level > 0 and current_level <= heading_level then
-                    -- Stop if a heading of same or higher level is found
-                    break
-                else
-                    table.insert(content_to_embed, file_line)
-                end
-            end
-            ::continue::
+        local heading_levels = get_heading_levels(file_lines)
+        local heading_line = find_heading(file_lines, heading_levels, heading)
+        if not heading_line then
+            return nil, "Heading not found in " .. path .. ": " .. heading, nil
         end
 
-        if not in_section then
-            return nil, "Heading not found in " .. path .. ": " .. heading, nil
+        for line_number = heading_line + 1, #file_lines do
+            local level = heading_levels[line_number]
+            if level and level <= heading_levels[heading_line] then
+                -- Stop if a heading of same or higher level is found
+                break
+            end
+            table.insert(content_to_embed, file_lines[line_number])
         end
     end
 
@@ -687,15 +751,15 @@ local function open_embedded_file()
     vim.cmd("edit " .. resolved_path)
 
     if heading then
-        -- Schedule a search for the heading after the file is opened
+        -- Schedule the jump to the heading after the file is opened
         vim.schedule(function()
-            local decoded_heading = urldecode(heading)
-            -- Escape special characters in heading for search pattern
-            local escaped_heading = vim.fn.escape(decoded_heading, [[\/.*^$[]])
-            -- Search for the heading (case-insensitive)
-            vim.cmd("/^#\\+.*" .. escaped_heading .. "/i")
-            -- Move cursor to the beginning of the line
-            vim.cmd("normal! ^")
+            local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+            local heading_line = find_heading(lines, get_heading_levels(lines), urldecode(heading) or heading)
+            if not heading_line then
+                vim.notify("Heading not found: " .. heading, vim.log.levels.WARN)
+                return
+            end
+            vim.api.nvim_win_set_cursor(0, { heading_line, 0 })
         end)
     end
 end
@@ -725,8 +789,9 @@ local function pick_file_and_heading()
 
         -- Extract headings
         local headings = {}
-        for _, line in ipairs(lines) do
-            if line:match("^#") then
+        local heading_levels = get_heading_levels(lines)
+        for line_number, line in ipairs(lines) do
+            if heading_levels[line_number] then
                 table.insert(headings, line)
             end
         end
