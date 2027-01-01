@@ -25,6 +25,7 @@ vim.api.nvim_set_hl(0, "EmbedMdBoldItalic", {
 ---@class MarkdownEmbedConfig
 ---@field base_path string?
 ---@field mappings MarkdownEmbedMappings
+---@field use_markview boolean
 
 ---@type MarkdownEmbedConfig
 local config = {
@@ -33,6 +34,7 @@ local config = {
         add_embed = "<Leader>ae",
         open_embed = "<Leader>oe",
     },
+    use_markview = false,
 }
 
 ---Parses a line to extract the path and an optional heading.
@@ -357,6 +359,42 @@ local function create_virtual_lines(content, indent, highlight_group)
     return virtual_lines
 end
 
+---Creates the bordered virtual lines from content that is rendered by markview.
+---Returns nil if markview is not available, so that the caller can fall back.
+---@param content string[]?
+---@param indent string
+---@param border_hl string
+---@return table[][]? virtual_lines
+local function create_markview_lines(content, indent, border_hl)
+    if not content or #content == 0 then
+        return nil
+    end
+
+    local max_width = math.floor(vim.api.nvim_win_get_width(0) * 0.8)
+    local lines, widths = require("markdown-embed.markview").render(content, max_width)
+    if not lines or not widths then
+        return nil
+    end
+
+    local display_width = 0
+    for _, width in ipairs(widths) do
+        display_width = math.max(display_width, width)
+    end
+
+    local border = string.rep("─", display_width + 2)
+    local virtual_lines = { { { indent .. "┌" .. border .. "┐", border_hl } } }
+    for index, chunks in ipairs(lines) do
+        local padding = string.rep(" ", display_width - widths[index])
+        local virtual_line = { { indent .. "│ ", border_hl } }
+        vim.list_extend(virtual_line, chunks)
+        table.insert(virtual_line, { padding .. " │", border_hl })
+        table.insert(virtual_lines, virtual_line)
+    end
+    table.insert(virtual_lines, { { indent .. "└" .. border .. "┘", border_hl } })
+
+    return virtual_lines
+end
+
 ---Main function to update embedded Markdown content
 local function update_embeds()
     -- Create a namespace for our extmarks
@@ -380,7 +418,10 @@ local function update_embeds()
                     -- Prepend the heading to the content to be displayed
                     table.insert(content, 1, "# " .. heading)
                 end
-                embedded_lines = create_virtual_lines(content, indent, "EmbedMdContent")
+                if config.use_markview then
+                    embedded_lines = create_markview_lines(content, indent, "EmbedMdContent")
+                end
+                embedded_lines = embedded_lines or create_virtual_lines(content, indent, "EmbedMdContent")
             end
             -- Add empty virtual line above the content
             table.insert(embedded_lines, 1, { { "" } })
